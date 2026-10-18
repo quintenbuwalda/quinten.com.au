@@ -1,30 +1,150 @@
 name: build, deploy
 
+# This deploy config is built with the use of LLMs. I don't want to write build configs.
+
 on:
   push:
     branches:
-      - main
+      - "**"
+  pull_request:
   workflow_dispatch:
 
 concurrency:
-  group: cloudflare-pages-production
+  group: cf-deploy-\${{ github.ref_name }}
   cancel-in-progress: true
 
 jobs:
-  deploy:
+  validate:
+    name: 🔍 Pre-flight & Lint
     runs-on: texlive-builder
-
     steps:
       - name: Checkout
-        uses: https://github.com/actions/checkout@v4
+        uses: https://github.com/actions/checkout@v6
         with:
           github-server-url: http://gitea:3000
 
-      - name: Build site
+      - name: Verify Build Script & Toolchain
+        run: |
+          bash -n ./build.sh
+          echo "✅ build.sh syntax OK"
+          pdflatex --version | head -n 1
+          node -v
+          wrangler --version
+
+  build:
+    name: 📄 Build TeX & Site
+    needs: validate
+    runs-on: texlive-builder
+    container:
+      volumes:
+        - /tmp/ci-workspace/\${{ github.run_id }}:/ci-cache
+    steps:
+      - name: Checkout
+        uses: https://github.com/actions/checkout@v6
+        with:
+          github-server-url: http://gitea:3000
+
+      - name: Compile Site
         run: ./build.sh
 
-      - name: Deploy to CF Pages
+      - name: Stage Built Workspace for Deploy
+        run: |
+          rm -rf /ci-cache/*
+          cp -a . /ci-cache/
+
+  deploy-production:
+    name: 🚀 Deploy Prod
+    needs: build
+    if: github.ref_name == 'main' && github.event_name != 'pull_request'
+    runs-on: texlive-builder
+    container:
+      volumes:
+        - /tmp/ci-workspace/\${{ github.run_id }}:/ci-cache
+    steps:
+      - name: Deploy to Cloudflare (Production)
+        working-directory: /ci-cache
         env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: wrangler deploy
+          CLOUDFLARE_API_TOKEN: \${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: \${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          # Auto-detect whether this repo uses Cloudflare Pages or Workers Static Assets
+          if grep -q "pages_build_output_dir" wrangler.toml wrangler.json* 2>/dev/null; then
+            wrangler pages deploy --branch=main
+          else
+            wrangler deploy
+          fi
+          rm -rf /ci-cache/*
+
+  deploy-preview:
+    name: 🧪 Preview (\${{ github.ref_name }})
+    needs: build
+    if: github.ref_name != 'main' || github.event_name == 'pull_request'
+    runs-on: texlive-builder
+    container:
+      volumes:
+        - /tmp/ci-workspace/\${{ github.run_id }}:/ci-cache
+    steps:
+      - name: Deploy Branch Preview to Cloudflare
+        working-directory: /ci-cache
+        env:
+          CLOUDFLARE_API_TOKEN: \${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: \${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          # Sanitize branch name for Cloudflare URL alias (lowercase alphanumeric + hyphens, max 28 chars)
+          BRANCH_ALIAS=\$(echo "${{ github.head_ref \vert{}\vert{} github.ref_name }}" \vert{} tr '[:upper:]' '[:lower:]' \vert{} sed 's/[^a-z0-9-]/-/g' \vert{} sed 's/--*/-/g' \vert{} sed 's/^-//;s/-$//' | cut -c1-28)
+          echo "Deploying preview for branch alias: \$BRANCH_ALIAS"
+
+          if grep -q "pages_build_output_dir" wrangler.toml wrangler.json* 2>/dev/null; then
+            # Cloudflare Pages branch preview
+            wrangler pages deploy --branch="\$BRANCH_ALIAS"
+          else
+            # Cloudflare Workers preview URL alias (<alias>-<worker>.<subdomain>.workers.dev)
+            wrangler versions upload --preview-alias "\$BRANCH_ALIAS"
+          fi
+          rm -rf /ci-cache/*
+
+  notify-failure:
+    name: 🔔 Notify on Failure
+    needs: [validate, build, deploy-production, deploy-preview]
+    if: |
+      always() && (
+        needs.validate.result == 'failure' ||
+        needs.build.result == 'failure' ||
+        needs.deploy-production.result == 'failure' ||
+        needs.deploy-preview.result == 'failure'
+      )
+    runs-on: texlive-builder
+    container:
+      volumes:
+        - /tmp/ci-workspace/\${{ github.run_id }}:/ci-cache
+    steps:
+      - name: Send Failure Alert & Clean Workspace
+        env:
+          WEBHOOK_URL: \${{ secrets.NOTIFY_WEBHOOK_URL }}
+        run: |
+          rm -rf /ci-cache/*
+          
+          FAILED_STAGES=""
+          [ "\${{ needs.validate.result }}" == "failure" ] && FAILED_STAGES="Validate "
+          [ "${{ needs.build.result }}" == "failure" ] && FAILED_STAGES="${FAILED_STAGES}Build "
+          [ "${{ needs.deploy-production.result }}" == "failure" ] && FAILED_STAGES="${FAILED_STAGES}Prod-Deploy "
+          [ "${{ needs.deploy-preview.result }}" == "failure" ] && FAILED_STAGES="${FAILED_STAGES}Preview-Deploy "
+
+          MSG="❌ CI Failed on \${{ github.repository }} (branch: ${{ github.ref_name }}, commit:${{ github.sha }}). Failed stage(s): \${FAILED_STAGES}"
+          RUN_URL="https://git.quinten.com.au/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+
+          echo "\$MSG"
+          echo "Logs: \$RUN_URL"
+
+          # Sends webhook if NOTIFY_WEBHOOK_URL secret is configured (supports Home Assistant, Discord, Slack, or ntfy)
+          if [ -n "\$WEBHOOK_URL" ]; then
+            curl -fsSL -X POST "\$WEBHOOK_URL" \
+              -H "Content-Type: application/json" \
+              -d "{
+                \"content\": \"$MSG\n$RUN_URL\",
+                \"repository\": \"\${{ github.repository }}\",
+                \"branch\": \"\${{ github.ref_name }}\",
+                \"failed_stages\": \"\${FAILED_STAGES}\",
+                \"run_url\": \"\$RUN_URL\"
+              }" || true
+          fi
