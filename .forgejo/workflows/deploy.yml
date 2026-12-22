@@ -21,7 +21,7 @@ jobs:
       - name: Checkout
         uses: https://github.com/actions/checkout@v6
         with:
-          github-server-url: http://gitea:3000
+          github-server-url: http://forgejo:3000
 
       - name: Verify Build Script & Toolchain
         run: |
@@ -42,7 +42,7 @@ jobs:
       - name: Checkout
         uses: https://github.com/actions/checkout@v6
         with:
-          github-server-url: http://gitea:3000
+          github-server-url: http://forgejo:3000
 
       - name: Compile Site
         run: ./build.sh
